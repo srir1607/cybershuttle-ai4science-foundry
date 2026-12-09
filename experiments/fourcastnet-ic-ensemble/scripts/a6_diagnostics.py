@@ -199,9 +199,10 @@ def main():
     L += ["", f"Channels flagged: {flagged} of 20.", ""]
     if flagged_ch:
         L += ["### ACC of the flagged channels from the same forecasts", "",
-              "ACC subtracts the climatology and divides by the global std, so a wrong global mean "
-              "does not change it. The model's input normalization does use the mean, so this table "
-              "shows whether the forecast of a flagged channel looks healthy anyway.", "",
+              "The upstream ACC is uncentered. When a channel's data sit several standard deviations "
+              "from the climatology file, both anomalies share a large constant and ACC approaches 1 "
+              "whatever the forecast does. Read this table as a symptom of that offset. It is not a "
+              "skill score for the channel.", "",
               "| channel | lead (h) | start 0 | mean over starts | N starts |", "|---|---|---|---|---|"]
         for c, nm in flagged_ch:
             for lh in TABLE_LEADS:

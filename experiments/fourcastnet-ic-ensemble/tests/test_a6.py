@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.join(ROOT, "scripts"))
 import ens_stats as es  # noqa: E402
 import a6_stats as a6  # noqa: E402
 import multi_ic_inference as mi  # noqa: E402
+import a6_shift_test as sh  # noqa: E402
 
 H, W, N, C = 36, 72, 40, 20
 
@@ -116,6 +117,36 @@ def test_multi_ic_and_diagnostics():
         assert "| z500 | 234 |" in md
 
 
+def test_shift_run_and_summary():
+    rng = np.random.default_rng(3)
+    data = rng.normal(size=(N, C, H + 1, W)).astype(np.float32)
+    data[:, 15] += 7.0                       # channel 15 averages about 7 in this fake window
+    wm = sh.window_mean_of(data, 15, H)
+    assert abs(wm - 7.0) < 0.1, wm
+    params = Params()
+    params.means = np.zeros((C, 1, 1)); params.stds = np.full((C, 1, 1), 2.0)
+    seen = []
+
+    def fake_setup(p):
+        return data, None
+
+    def fake_infer(p, ic, d, model):
+        T = int(p["prediction_length"])
+        seen.append(float(p.means[15, 0, 0]))
+        acc = np.full((T, C), 0.5)
+        acc[:, 14] = 0.9 - 0.01 * abs(p.means[15, 0, 0])   # z500 ACC depends on the mean in use
+        return (np.zeros((1, T, C, 2, 2)), np.zeros((1, T, C, 2, 2)), np.zeros((1, T, C)), acc[None], acc[None])
+
+    res = sh.run_shift(params, fake_setup, fake_infer, 15, [-0.5, 0.0, 1.0], H=H, log=lambda s: None)
+    assert np.allclose(seen, [-0.5 * wm, 0.0, wm]), seen
+    assert params.means[15, 0, 0] == 0.0, "released mean must be restored"
+    assert res["acc"].shape == (3, N, C) and float(res["window_mean"]) == wm
+    assert abs(res["acc"][1, 5, 14] - 0.9) < 1e-12 and res["acc"][2, 5, 14] < res["acc"][1, 5, 14]
+    L = "\n".join(sh.summarize(res, {96: 0.93, 144: 0.83, 192: 0.71, 234: 0.61}, 1.2e-07))
+    assert "| +1.00 | +0.00 |" in L and "Control check" in L and "paper approx" in L, L
+
+
 if __name__ == "__main__":
     test_acc_variants_and_persistence(); print("PASS test_acc_variants_and_persistence")
     test_multi_ic_and_diagnostics(); print("PASS test_multi_ic_and_diagnostics")
+    test_shift_run_and_summary(); print("PASS test_shift_run_and_summary")
