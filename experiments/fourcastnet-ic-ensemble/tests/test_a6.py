@@ -1,0 +1,114 @@
+"""Tests for scripts/a6_stats.py, multi_ic_inference.py and a6_diagnostics.py.
+
+Uses a fake model and a small fake h5 file (36 x 72 grid, 12 states). Output is stamped
+synthetic, and the diagnostics script refuses it unless --allow-synthetic is given.
+This tests code paths and arithmetic only, nothing about FourCastNet.
+Run: python tests/test_a6.py
+"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.join(HERE, "..")
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+import ens_stats as es  # noqa: E402
+import a6_stats as a6  # noqa: E402
+import multi_ic_inference as mi  # noqa: E402
+
+H, W, N, C = 36, 72, 40, 20
+
+
+class Params(dict):
+    __getattr__ = dict.__getitem__
+    __setattr__ = dict.__setitem__
+
+
+def test_acc_variants_and_persistence():
+    rng = np.random.default_rng(0)
+    w = es.lat_weights(H)
+    t = rng.normal(size=(5, H, W))
+    clim = rng.normal(size=(H, W)) * 0.1
+    v = a6.acc_variants(t, t, clim, w)
+    for k, x in v.items():
+        assert np.allclose(x, 1.0), k
+    v2 = a6.acc_variants(-t + 2 * clim, t, clim, w)  # exactly opposite anomalies
+    assert np.allclose(v2["upstream"], -1.0) and np.allclose(v2["unweighted"], -1.0)
+    p = a6.persistence_acc(t, 1, clim, w)
+    assert p.shape == (4,) and abs(p[0] - 1.0) < 1e-12
+    z, r = a6.window_check(3.0, 2.0, 1.0, 2.0)
+    assert z == 1.0 and r == 1.0
+
+
+def build_fake(tmp):
+    import h5py
+    rng = np.random.default_rng(1)
+    data = rng.normal(size=(N, C, H + 1, W)).astype(np.float32)
+    ddir = os.path.join(tmp, "data")
+    os.makedirs(ddir)
+    with h5py.File(os.path.join(ddir, "2018.h5"), "w") as f:
+        f.create_dataset("fields", data=data)
+    means = np.zeros((1, C, 1, 1)); stds = np.ones((1, C, 1, 1))
+    tm = np.zeros((1, C, H + 1, W), dtype=np.float32)
+    np.save(os.path.join(tmp, "gm.npy"), means)
+    np.save(os.path.join(tmp, "gs.npy"), stds)
+    np.save(os.path.join(tmp, "tm.npy"), tm)
+    paths = {"inf_data_path": ddir, "global_means_path": os.path.join(tmp, "gm.npy"),
+             "global_stds_path": os.path.join(tmp, "gs.npy"), "time_means_path": os.path.join(tmp, "tm.npy")}
+    return data, paths
+
+
+def test_multi_ic_and_diagnostics():
+    with tempfile.TemporaryDirectory() as tmp:
+        data, paths = build_fake(tmp)
+        w = es.lat_weights(H)
+        calls = []
+
+        def fake_setup(params):
+            return data, None
+
+        def fake_infer(params, ic, d, model):
+            T = int(params["prediction_length"])
+            calls.append((ic, T))
+            assert ic + T == N, "rollout must end exactly at the end of the file"
+            truth = d[ic:ic + T, :, 0:H, :].astype(np.float64)
+            rng = np.random.default_rng(ic)
+            pred = 0.9 * truth + 0.3 * rng.normal(size=truth.shape) * (np.arange(T)[:, None, None, None] / T)
+            acc = np.stack([es.weighted_acc(pred[:, c], truth[:, c], w) for c in range(C)], 1)
+            rmse = np.stack([es.weighted_rmse(pred[:, c], truth[:, c], w) for c in range(C)], 1)
+            return (truth[None].astype(np.float32), pred[None].astype(np.float32),
+                    rmse[None], acc[None], acc[None])
+
+        params = Params()
+        res, fields = mi.run_multi_ic(params, fake_setup, fake_infer, min_steps=6, log=lambda s: None)
+        assert [c[0] for c in calls] == list(range(0, N - 6 + 1))
+        assert res["acc"].shape == (N - 5, N, C)
+        assert np.isnan(res["acc"][1, N - 1, 14]) and not np.isnan(res["acc"][1, N - 2, 14])
+        assert not np.isnan(res["acc"][0]).any()
+        assert fields["z500_pred"].shape == (N, H, W)
+
+        res["synthetic"] = np.array(True)
+        np.savez_compressed(os.path.join(tmp, "multi_ic.npz"), **res)
+        np.savez_compressed(os.path.join(tmp, "ic0_fields.npz"), **fields)
+        json.dump(paths, open(os.path.join(tmp, "paths.json"), "w"))
+        cmd = [sys.executable, os.path.join(ROOT, "scripts", "a6_diagnostics.py"), "--results-dir", tmp,
+               "--paper-csv", os.path.join(ROOT, "reference", "paper_z500_acc_approx.csv")]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        assert r.returncode != 0 and "synthetic" in (r.stdout + r.stderr).lower()
+        r = subprocess.run(cmd + ["--allow-synthetic"], capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        for f in ("a6_summary.md", "a6_summary.csv", "a6_acc_by_start.png", "a6_acc_definitions.png"):
+            assert os.path.isfile(os.path.join(tmp, f)), f
+        md = open(os.path.join(tmp, "a6_summary.md")).read()
+        assert "SYNTHETIC" in md and "Channels flagged: 0 of 20" in md
+        assert "| 192 | 8 |" in md, md[:900]   # 8 starts can reach 192 h in a 40-state file
+        assert "| z500 | 234 |" in md
+
+
+if __name__ == "__main__":
+    test_acc_variants_and_persistence(); print("PASS test_acc_variants_and_persistence")
+    test_multi_ic_and_diagnostics(); print("PASS test_multi_ic_and_diagnostics")
