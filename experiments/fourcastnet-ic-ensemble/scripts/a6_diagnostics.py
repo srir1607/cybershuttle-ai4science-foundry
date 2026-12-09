@@ -151,6 +151,7 @@ def main():
     L += ["## E2. Same start-0 forecast, four ACC definitions", "",
           "| var | lead (h) | upstream | unweighted | centered | window-mean clim | persistence |",
           "|---|---|---|---|---|---|---|"]
+    checks = []
     fig, axs = plt.subplots(1, 2, figsize=(12, 4.2))
     for ax, (name, ch) in zip(axs, CH.items()):
         clim = (tmeans[ch][0:H] - gmean[ch]) / gstd[ch]
@@ -158,8 +159,8 @@ def main():
                               fields[f"{name}_truth"].astype(np.float64), clim, w)
         base = m["acc"][0, :, ch]
         diff = np.nanmax(np.abs(var["upstream"] - base))
-        L.append(f"(check) {name}: recomputed upstream ACC vs the value inference.py wrote, "
-                 f"max abs diff = {diff:.2e}")
+        checks.append(f"- Check, {name}: recomputed upstream ACC vs the value inference.py wrote, "
+                      f"max abs diff = {diff:.2e}")
         pe = pers[name][0]
         for lh in TABLE_LEADS:
             if lh not in lead:
@@ -177,7 +178,7 @@ def main():
         ax.set_title(f"{name.upper()} start 0: ACC definition" + tag, fontsize=10)
         ax.set_xlabel("lead (h)"); ax.set_ylabel("ACC"); ax.grid(alpha=0.3); ax.legend(fontsize=8)
     fig.tight_layout(); fig.savefig(os.path.join(out, "a6_acc_definitions.png"), dpi=150); plt.close(fig)
-    L.append("")
+    L += [""] + checks + [""]
 
     # ---------------- E3: statistics pairing
     L += ["## E3. Window statistics against the released normalization statistics", "",
@@ -187,12 +188,32 @@ def main():
           "| ch | name | window mean | global mean | global std | z | ratio | flag |",
           "|---|---|---|---|---|---|---|---|"]
     flagged = 0
+    flagged_ch = []
     for c, nm, mean, gm, gs, z, r in window_stats(h5path, gmean, gstd, w, H):
         fl = "FLAG" if (abs(z) > 3 or not (0.3 <= r <= 3)) else ""
         flagged += bool(fl)
+        if fl:
+            flagged_ch.append((c, nm))
         L.append(f"| {c} | {nm} | {mean:.4g} | {gm:.4g} | {gs:.4g} | {z:.2f} | {r:.2f} | {fl} |")
         csv_rows.append(["E3", nm, c, None, mean, gm, gs, z, r, fl])
     L += ["", f"Channels flagged: {flagged} of 20.", ""]
+    if flagged_ch:
+        L += ["### ACC of the flagged channels from the same forecasts", "",
+              "ACC subtracts the climatology and divides by the global std, so a wrong global mean "
+              "does not change it. The model's input normalization does use the mean, so this table "
+              "shows whether the forecast of a flagged channel looks healthy anyway.", "",
+              "| channel | lead (h) | start 0 | mean over starts | N starts |", "|---|---|---|---|---|"]
+        for c, nm in flagged_ch:
+            for lh in TABLE_LEADS:
+                if lh not in lead:
+                    continue
+                i = int(np.where(lead == lh)[0][0])
+                vals = m["acc"][:, i, c]
+                ok = ~np.isnan(vals)
+                if ok.any():
+                    L.append(f"| {nm} | {lh} | {vals[0]:.3f} | {vals[ok].mean():.3f} | {int(ok.sum())} |")
+                    csv_rows.append(["E3acc", nm, lh, int(ok.sum()), None, vals[ok].mean(), None, vals[0], None, None])
+        L.append("")
 
     with open(os.path.join(out, "a6_summary.md"), "w") as f:
         f.write("\n".join(L))

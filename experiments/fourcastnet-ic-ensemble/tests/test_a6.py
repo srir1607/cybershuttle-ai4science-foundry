@@ -53,6 +53,7 @@ def build_fake(tmp):
     with h5py.File(os.path.join(ddir, "2018.h5"), "w") as f:
         f.create_dataset("fields", data=data)
     means = np.zeros((1, C, 1, 1)); stds = np.ones((1, C, 1, 1))
+    means[0, 15] = 10.0   # deliberately mismatched channel so the E3 flag path is exercised
     tm = np.zeros((1, C, H + 1, W), dtype=np.float32)
     np.save(os.path.join(tmp, "gm.npy"), means)
     np.save(os.path.join(tmp, "gs.npy"), stds)
@@ -104,7 +105,13 @@ def test_multi_ic_and_diagnostics():
         for f in ("a6_summary.md", "a6_summary.csv", "a6_acc_by_start.png", "a6_acc_definitions.png"):
             assert os.path.isfile(os.path.join(tmp, f)), f
         md = open(os.path.join(tmp, "a6_summary.md")).read()
-        assert "SYNTHETIC" in md and "Channels flagged: 0 of 20" in md
+        assert "SYNTHETIC" in md and "Channels flagged: 1 of 20" in md
+        assert "ACC of the flagged channels" in md and "| t500 | 96 |" in md
+        lines = md.splitlines()
+        first = next(i for i, l in enumerate(lines) if l.startswith("| z500 | 96 |"))
+        last = max(i for i, l in enumerate(lines) if l.startswith("| t850 | 234 |"))
+        assert not any("heck" in l for l in lines[first:last + 1]), "check lines must not sit inside the E2 table"
+        assert any(l.startswith("- Check, z500") for l in lines) and any(l.startswith("- Check, t850") for l in lines)
         assert "| 192 | 8 |" in md, md[:900]   # 8 starts can reach 192 h in a 40-state file
         assert "| z500 | 234 |" in md
 
